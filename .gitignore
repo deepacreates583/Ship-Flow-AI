@@ -1,0 +1,39 @@
+﻿# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Virtual Environments
+.venv/
+venv/
+env/
+
+# Environment Variables and Secrets
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+.idea/
+
+# Machine Learning Artifacts
+*.pkl
+*.joblib
+*.model
+
+# Logs
+*.log
+
+# Frontend
+node_modules/
+dist/
+build/
+
+# Operating System
+.DS_Store
+Thumbs.db
+
+# Jupyter
+.ipynb_checkpoints/
