@@ -1,6 +1,12 @@
-from typing import Literal
+from email.utils import parseaddr
 
-from pydantic import BaseModel, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    ValidationError,
+)
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import SystemMessage, HumanMessage
 
@@ -8,44 +14,87 @@ from app.agents.state import EmailAgentState
 from app.agents.prompts import (
     EMAIL_ANALYSIS_SYSTEM_PROMPT,
     EMAIL_REPLY_SYSTEM_PROMPT,
-    EMAIL_CLASSIFICATION_CATEGORIES,
-    EMAIL_PRIORITY_LEVELS,
-    EMAIL_SENTIMENT_LABELS,
 )
+from app.schemas.email_intelligence import EmailIntelligenceResult
 from app.core.config import settings
 
 
-class EmailAnalysis(BaseModel):
-    category: Literal[
-        "order_inquiry",
-        "shipping_update",
-        "delivery_issue",
-        "payment_issue",
-        "refund_request",
-        "cancellation_request",
-        "customer_complaint",
-        "general_inquiry",
-        "other",
-    ]
+# Backward-compatible name for existing imports.
+EmailAnalysis = EmailIntelligenceResult
 
-    summary: str = Field(description="A concise factual summary of the email.")
 
-    priority: Literal["low", "medium", "high", "critical"]
+class IncomingEmailInput(BaseModel):
+    """
+    Validated input received before email intelligence processing.
+    """
 
-    sentiment: Literal["positive", "neutral", "negative", "mixed"]
-
-    urgency_reason: str = Field(
-        description="Explain the reason for the assigned priority."
+    model_config = ConfigDict(
+        extra="ignore",
+        str_strip_whitespace=True,
     )
+
+    sender: EmailStr
+    subject: str = Field(default="", max_length=500)
+    body: str = Field(default="", max_length=50000)
+
+    @classmethod
+    def from_state(cls, state: EmailAgentState):
+        sender = state.get("sender", "")
+        subject = state.get("subject", "")
+        body = state.get("body", "")
+
+        if not isinstance(sender, str):
+            raise ValueError("Email sender must be a string.")
+
+        if not isinstance(subject, str):
+            raise ValueError("Email subject must be a string.")
+
+        if not isinstance(body, str):
+            raise ValueError("Email body must be a string.")
+
+        if not subject.strip() and not body.strip():
+            raise ValueError(
+                "Email subject and body cannot both be empty."
+            )
+
+        _, parsed_sender = parseaddr(sender.strip())
+
+        if not parsed_sender:
+            raise ValueError(
+                "A valid sender email address is required."
+            )
+
+        return cls(
+            sender=parsed_sender,
+            subject=subject,
+            body=body,
+        )
 
 
 class ReplyDraft(BaseModel):
+    """
+    Validated reply draft. This model never sends an email.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        str_strip_whitespace=True,
+    )
+
     draft_reply: str = Field(
-        description="A professional email reply grounded in the supplied context."
+        min_length=1,
+        max_length=10000,
+        description=(
+            "A professional email reply grounded in supplied context."
+        ),
     )
 
 
 def get_gemini_model():
+    """
+    Create the configured Gemini model.
+    """
+
     if not settings.GEMINI_API_KEY:
         raise ValueError("GEMINI_API_KEY is not configured.")
 
@@ -56,111 +105,215 @@ def get_gemini_model():
     )
 
 
+def validate_model_result(result, schema):
+    """
+    Validate structured model output before using it.
+    """
+
+    if isinstance(result, schema):
+        return result
+
+    if isinstance(result, dict):
+        return schema.model_validate(result)
+
+    raise ValueError(
+        "The AI model returned an unexpected response format."
+    )
+
+
 def analyze_email_node(state: EmailAgentState) -> dict:
     """
-    Analyze an email and return validated intelligence.
+    Validate and analyze an incoming email.
+
+    Every execution starts with a clean reply-draft state.
     """
 
-    try:
-        subject = state.get("subject", "")
-        body = state.get("body", "")
-        sender = state.get("sender", "")
+    clean_draft_state = {
+        "draft_reply": "",
+        "requires_human_approval": False,
+    }
 
-        if not subject.strip() and not body.strip():
-            raise ValueError("Email subject and body cannot both be empty.")
+    try:
+        validated_email = IncomingEmailInput.from_state(state)
 
         email_content = f"""
-        Sender: {sender}
-        Subject: {subject}
-        Email Body:
-        {body}
-        """
+Sender: {validated_email.sender}
+Subject: {validated_email.subject}
+
+Original Email Body:
+{validated_email.body}
+"""
 
         model = get_gemini_model()
-        structured_model = model.with_structured_output(EmailAnalysis)
 
-        result = structured_model.invoke(
+        structured_model = model.with_structured_output(
+            EmailIntelligenceResult
+        )
+
+        raw_result = structured_model.invoke(
             [
                 SystemMessage(content=EMAIL_ANALYSIS_SYSTEM_PROMPT),
                 HumanMessage(content=email_content),
             ]
         )
 
-        if result.category not in EMAIL_CLASSIFICATION_CATEGORIES:
-            raise ValueError("Invalid email category returned.")
-
-        if result.priority not in EMAIL_PRIORITY_LEVELS:
-            raise ValueError("Invalid email priority returned.")
-
-        if result.sentiment not in EMAIL_SENTIMENT_LABELS:
-            raise ValueError("Invalid email sentiment returned.")
+        result = validate_model_result(
+            raw_result,
+            EmailIntelligenceResult,
+        )
 
         return {
             "category": result.category,
+            "confidence_score": result.confidence_score,
             "summary": result.summary,
             "priority": result.priority,
+            "priority_score": result.priority_score,
             "sentiment": result.sentiment,
             "urgency_reason": result.urgency_reason,
+            "extracted_entities": result.extracted_entities,
+            "missing_information": result.missing_information,
             "processing_status": "completed",
             "errors": [],
+            **clean_draft_state,
         }
 
-    except Exception as exc:
+    except ValidationError:
         return {
             "processing_status": "failed",
-            "errors": [f"Email analysis failed: {str(exc)}"],
+            "errors": [
+                "Email analysis failed: input or AI response validation failed."
+            ],
+            **clean_draft_state,
+        }
+
+    except ValueError as exc:
+        return {
+            "processing_status": "failed",
+            "errors": [
+                f"Email analysis failed: {str(exc)}"
+            ],
+            **clean_draft_state,
+        }
+
+    except Exception:
+        return {
+            "processing_status": "failed",
+            "errors": [
+                "Email analysis failed: the AI service is unavailable or returned an unexpected error."
+            ],
+            **clean_draft_state,
         }
 
 
 def generate_reply_node(state: EmailAgentState) -> dict:
     """
-    Generate a reply draft without sending the email.
+    Generate a validated reply draft without sending the email.
     """
 
     try:
-        subject = state.get("subject", "")
-        body = state.get("body", "")
-        summary = state.get("summary", "")
-        category = state.get("category", "")
+        subject = state.get("subject", "") or ""
+        body = state.get("body", "") or ""
+        summary = state.get("summary", "") or ""
+        category = state.get("category", "") or ""
+        missing_information = state.get(
+            "missing_information", []
+        ) or []
 
-        if not body.strip():
-            raise ValueError("Email body is required to generate a reply.")
+        if not isinstance(body, str) or not body.strip():
+            raise ValueError(
+                "Email body is required to generate a reply."
+            )
+
+        if not isinstance(subject, str):
+            raise ValueError("Email subject must be a string.")
+
+        if not isinstance(summary, str):
+            raise ValueError("Email summary must be a string.")
+
+        if not isinstance(category, str):
+            raise ValueError("Email category must be a string.")
+
+        if not isinstance(missing_information, list):
+            raise ValueError(
+                "Missing-information data must be a list."
+            )
+
+        if not all(
+            isinstance(item, str) and item.strip()
+            for item in missing_information
+        ):
+            raise ValueError(
+                "Missing-information entries must be non-empty strings."
+            )
 
         email_context = f"""
-        Original Email Subject: {subject}
+Original Email Subject:
+{subject}
 
-        Original Email Body:
-        {body}
+Original Email Body:
+{body}
 
-        Validated Email Summary:
-        {summary}
+Validated Email Summary:
+{summary}
 
-        Email Category:
-        {category}
-        """
+Email Category:
+{category}
+
+Missing Information:
+{missing_information}
+"""
 
         model = get_gemini_model()
-        structured_model = model.with_structured_output(ReplyDraft)
 
-        result = structured_model.invoke(
+        structured_model = model.with_structured_output(
+            ReplyDraft
+        )
+
+        raw_result = structured_model.invoke(
             [
                 SystemMessage(content=EMAIL_REPLY_SYSTEM_PROMPT),
                 HumanMessage(content=email_context),
             ]
         )
 
-        if not result.draft_reply.strip():
-            raise ValueError("The model returned an empty reply.")
+        result = validate_model_result(
+            raw_result,
+            ReplyDraft,
+        )
 
         return {
             "draft_reply": result.draft_reply,
             "requires_human_approval": True,
+            "processing_status": "completed",
             "errors": [],
         }
 
-    except Exception as exc:
+    except ValidationError:
         return {
+            "draft_reply": "",
+            "requires_human_approval": False,
             "processing_status": "failed",
-            "requires_human_approval": True,
-            "errors": [f"Reply generation failed: {str(exc)}"],
+            "errors": [
+                "Reply generation failed: the AI returned an invalid draft."
+            ],
+        }
+
+    except ValueError as exc:
+        return {
+            "draft_reply": "",
+            "requires_human_approval": False,
+            "processing_status": "failed",
+            "errors": [
+                f"Reply generation failed: {str(exc)}"
+            ],
+        }
+
+    except Exception:
+        return {
+            "draft_reply": "",
+            "requires_human_approval": False,
+            "processing_status": "failed",
+            "errors": [
+                "Reply generation failed: the AI service is unavailable or returned an unexpected error."
+            ],
         }

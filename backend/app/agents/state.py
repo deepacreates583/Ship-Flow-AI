@@ -16,10 +16,14 @@ class EmailAgentState(TypedDict, total=False):
 
     # Email intelligence
     category: str
+    confidence_score: float
     summary: str
     priority: Literal["low", "medium", "high", "critical"]
+    priority_score: float
     sentiment: Literal["positive", "neutral", "negative", "mixed"]
     urgency_reason: str
+    extracted_entities: dict[str, str]
+    missing_information: list[str]
 
     # Reply generation
     draft_reply: str
