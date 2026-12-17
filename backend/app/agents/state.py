@@ -2,9 +2,6 @@ from typing import Any, Literal, TypedDict
 
 
 class EmailAgentState(TypedDict, total=False):
-    """
-    Shared state passed between ShipFlow AI LangGraph nodes.
-    """
 
     # Original email data
     email_id: str
@@ -24,6 +21,25 @@ class EmailAgentState(TypedDict, total=False):
     urgency_reason: str
     extracted_entities: dict[str, str]
     missing_information: list[str]
+
+    # Decision engine
+    recommended_action: Literal[
+        "respond",
+        "request_information",
+        "escalate",
+        "manual_review",
+    ]
+
+    decision_reason: str
+
+    risk_level: Literal[
+        "low",
+        "medium",
+        "high",
+        "critical",
+    ]
+
+    decision_status: Literal["completed", "failed"]
 
     # Reply generation
     draft_reply: str
